@@ -1,14 +1,14 @@
 [build]
-  functions = "netlify/functions"
+  functions = "/.notify/functions"
 
 [[redirects]]
   from = "/webhook"
-  to = "/.netlify/functions/webhook"
+  to = "/.notify/functions/webhooks"
   status = 200
   force = true
 
 [[redirects]]
   from = "/api/webhook"
-  to = "/.netlify/functions/webhook"
+  to = "/.notify/functions/webhooks"
   status = 200
   force = true

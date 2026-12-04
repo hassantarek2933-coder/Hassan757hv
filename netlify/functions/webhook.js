@@ -1,4 +1,3 @@
-
 // Telegram webhook for the منصة أستاذ عاطف الجندي bot.
 // Netlify Function (Node 18+). Token and secret come from Netlify environment variables only.
 const SITE = "hassantarek1.space";
@@ -104,40 +103,60 @@ async function tg(token, method, params) {
   return r.json();
 }
 
-// Optional free-form layer. Only runs when OPENAI_API_KEY is set; otherwise the
-// "unknown" canned answer is used. Any failure falls back to the canned answer.
-async function aiAnswer(text) {
-  const key = process.env.OPENAI_API_KEY;
+// Free-form layer: Google Gemini (free tier). Used only when no canned rule matches.
+// Falls back to the canned answer on any error, timeout or missing key.
+const GEMINI_MODELS = [
+  process.env.GEMINI_MODEL || "gemini-2.5-flash-lite",
+  "gemini-3.5-flash",
+];
+
+const SYSTEM_PROMPT =
+  "أنت بوت منصة أستاذ عاطف الجندي التعليمية (الموقع hassantarek1.space) لطلاب أولى وتانية ثانوي الأزهري. " +
+  "ترد بالمصري العامي، بإيجاز شديد: ٣ أسطر كحد أقصى، من غير مقدمات ولا إيموجي كتير. " +
+  "الحقائق الثابتة: الدخول من الموقع hassantarek1.space ثم «بوابة الطالب» بكود من ٦ أرقام. " +
+  "الأكواد بتاخدها من أستاذ عاطف الجندي، والكود له عدد استخدامات محدود. " +
+  "وفي «دخول مباشر» برقم الموبايل المسجل عند الإدارة بعد تفعيل الحساب، وفي طلب دخول بدون كود بيظهر للإدارة لحد ما يتفعل. " +
+  "المحاضرات: أولى وتانية ثانوي، نحو وصرف وبلاغة وباقي المواد، وفي فيديو شرح على الصفحة الأولى. " +
+  "لو السؤال مش عن المنصة، قول في سطر إنك بوت المنصة بس. " +
+  "أي حاجة محتاجة إنسان (أسعار، اشتراك، تفعيل، استثناءات، شكاوى) لازم تنتهي بـ: تواصل مع الإدارة: " + ADMIN + ". " +
+  "ممنوع تخترع أسعار أو مواعيد أو سياسات أو أكواد.";
+
+async function geminiAnswer(text) {
+  const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
-  try {
-    const r = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-      body: JSON.stringify({
-        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        max_tokens: 220,
-        messages: [
-          {
-            role: "system",
-            content:
-              "أنت بوت منصة أستاذ عاطف الجندي التعليمية (الموقع hassantarek1.space) للطلاب الأزهريين. " +
-              "ترد بالمصري، بإيجاز (٣ أسطر كحد أقصى)، عن المنصة فقط: الدخول للموقع ثم بوابة الطالب بكود من ٦ أرقام، " +
-              "الأكواد بتاخدها من أستاذ عاطف الجندي وعدد استخداماتها محدود، وفي دخول مباشر برقم الموبايل المسجل عند الإدارة، " +
-              "وفي طلب دخول بدون كود بيظهر للإدارة لحد ما يتفعل، والمحاضرات لأولى وتانية ثانوي (نحو وصرف وبلاغة وباقي المواد). " +
-              "لو السؤال مش عن المنصة قول إنك بوت المنصة بس. " +
-              "لأي حاجة محتاجة إنسان (أسعار، اشتراك، تفعيل، استثناءات، شكاوى) قول: تواصل مع الإدارة: " + ADMIN + ". " +
-              "متخترعش أسعار ولا مواعيد ولا سياسات.",
-          },
-          { role: "user", content: text },
-        ],
-      }),
-    });
-    const d = await r.json();
-    const out = d?.choices?.[0]?.message?.content?.trim();
-    return out || null;
-  } catch (e) {
-    return null;
+  for (const model of GEMINI_MODELS) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6500);
+    try {
+      const r = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-goog-api-key": key },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            contents: [{ role: "user", parts: [{ text }] }],
+            generationConfig: { temperature: 0.4, maxOutputTokens: 400 },
+          }),
+        }
+      );
+      clearTimeout(timer);
+      if (!r.ok) continue;
+      const d = await r.json();
+      const parts = d?.candidates?.[0]?.content?.parts || [];
+      const out = parts.map((p) => p.text || "").join("").trim();
+      if (out) return out;
+    } catch (e) {
+      clearTimeout(timer);
+    }
   }
+  return null;
+}
+
+function isGreeting(text) {
+  const t = norm(text);
+  return GREET.some((g) => t === g || (t.length < 25 && t.includes(g)));
 }
 
 exports.handler = async (event) => {
@@ -183,8 +202,9 @@ exports.handler = async (event) => {
   }
 
   let body = A[key] || A.unknown;
-  if (key === "unknown") {
-    const ai = await aiAnswer(text);
+  const wantsAI = key === "unknown" || (key === "greet" && !isGreeting(text));
+  if (wantsAI) {
+    const ai = await geminiAnswer(text);
     if (ai) body = ai;
   }
 

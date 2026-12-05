@@ -159,13 +159,171 @@ function isGreeting(text) {
   return GREET.some((g) => t === g || (t.length < 25 && t.includes(g)));
 }
 
-exports.handler = async (event) => {
-  if (event.httpMethod !== "POST") {
-    return { statusCode: 200, body: "bot alive" };
+// ---------- logging (Netlify Blobs) ----------
+let _store = null, _storeTried = false;
+
+async function blobStore() {
+  if (_storeTried) return _store;
+  _storeTried = true;
+  try {
+    const mod = await import("@netlify/blobs");
+    _store = mod.getStore("botlog");
+  } catch (e) {
+    _store = null;
   }
-  const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
+  return _store;
+}
+
+function who(msg) {
+  const f = msg.from || {};
+  const name = [f.first_name, f.last_name].filter(Boolean).join(" ").trim();
+  return { name: name || "طالب", username: f.username || "", id: String(f.id || "") };
+}
+
+async function logMessage(msg, key, replyText) {
+  try {
+    const s = await blobStore();
+    if (!s) return;
+    const ts = Date.now();
+    const w = who(msg);
+    const rec = {
+      ts,
+      iso: new Date(ts).toISOString(),
+      user_id: w.id,
+      name: w.name,
+      username: w.username,
+      chat_id: msg.chat.id,
+      chat_type: msg.chat.type,
+      chat_title: msg.chat.title || "",
+      text: (msg.text || msg.caption || "").slice(0, 800),
+      key,
+      reply: (replyText || "").slice(0, 400),
+    };
+    await s.setJSON("msg-" + String(ts).padStart(14, "0") + "-" + msg.message_id, rec);
+
+    const ukey = "user-" + w.id;
+    let u = null;
+    try { u = await s.get(ukey, { type: "json" }); } catch (e) { u = null; }
+    u = u || { first: rec.iso, count: 0 };
+    u.last = rec.iso;
+    u.count = (u.count || 0) + 1;
+    u.name = w.name;
+    u.username = w.username;
+    await s.setJSON(ukey, u);
+  } catch (e) {
+    // never break the bot because logging failed
+  }
+}
+
+async function forwardLog(msg, replyText) {
+  const chat = process.env.LOG_CHAT_ID;
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!chat || !token) return;
+  try {
+    const w = who(msg);
+    const when = new Date().toLocaleString("ar-EG", { timeZone: "Africa/Cairo" });
+    const src = msg.chat.type === "private" ? "خاص" : (msg.chat.title || "جروب");
+    const out =
+      "📩 " + w.name + (w.username ? " (@" + w.username + ")" : "") + " · " + src + "\n" +
+      when + "\n\n" +
+      (msg.text || msg.caption || "").slice(0, 700) + "\n\n" +
+      "↩️ " + (replyText || "").slice(0, 300);
+    await tg(token, "sendMessage", { chat_id: chat, text: out, disable_web_page_preview: true });
+  } catch (e) {
+    // ignore
+  }
+}
+
+function esc(x) {
+  return String(x == null ? "" : x)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderStats(rows, userCount, totalCount) {
+  const items = rows.map((r) => {
+    const when = new Date(r.ts).toLocaleString("ar-EG", { timeZone: "Africa/Cairo" });
+    const src = r.chat_type === "private" ? "خاص" : (r.chat_title || "جروب");
+    return (
+      '<div class="m">' +
+      '<div class="h"><b>' + esc(r.name) + "</b>" + (r.username ? ' <span class="u">@' + esc(r.username) + "</span>" : "") +
+      ' <span class="t">' + esc(when) + " · " + esc(src) + "</span></div>" +
+      '<div class="q">' + esc(r.text) + "</div>" +
+      '<div class="a">↩️ ' + esc(r.reply) + "</div>" +
+      "</div>"
+    );
+  }).join("");
+  return (
+    '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    "<title>سجل بوت المنصة</title><style>" +
+    "body{font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;background:#0f1720;color:#e8eef5;margin:0;padding:16px}" +
+    "h1{font-size:20px;margin:0 0 12px}" +
+    ".stats{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}" +
+    ".card{background:#1b2733;border-radius:12px;padding:12px 16px;flex:1;min-width:120px}" +
+    ".card b{display:block;font-size:24px;color:#ffd166}" +
+    ".card span{font-size:13px;color:#9fb0c0}" +
+    ".m{background:#1b2733;border-radius:12px;padding:12px;margin-bottom:10px}" +
+    ".h{font-size:13px;color:#9fb0c0;margin-bottom:6px}" +
+    ".u{color:#5fb3ff}" +
+    ".t{float:left;font-size:12px}" +
+    ".q{font-size:15px;line-height:1.6;white-space:pre-wrap}" +
+    ".a{font-size:13px;color:#8fd694;margin-top:8px;white-space:pre-wrap;border-top:1px solid #26333f;padding-top:8px}" +
+    "</style></head><body>" +
+    "<h1>سجل بوت المنصة</h1>" +
+    '<div class="stats">' +
+    '<div class="card"><b>' + totalCount + "</b><span>إجمالي الرسائل</span></div>" +
+    '<div class="card"><b>' + userCount + "</b><span>عدد الطلاب</span></div>" +
+    "</div>" +
+    (items || '<div class="m">مفيش رسائل متسجلة لحد الآن.</div>') +
+    "</body></html>"
+  );
+}
+
+async function statsPage(key) {
+  const expected = process.env.STATS_KEY || process.env.TELEGRAM_WEBHOOK_SECRET;
+  if (!expected || key !== expected) {
+    return { statusCode: 401, body: "unauthorized" };
+  }
+  const s = await blobStore();
+  if (!s) {
+    return { statusCode: 500, body: "storage not available (is @netlify/blobs installed?)" };
+  }
+  let msgKeys = [], userCount = 0;
+  try {
+    const res = await s.list({ prefix: "msg-" });
+    msgKeys = (res.blobs || []).map((b) => b.key).sort();
+  } catch (e) {}
+  try {
+    const res = await s.list({ prefix: "user-" });
+    userCount = (res.blobs || []).length;
+  } catch (e) {}
+  const last = msgKeys.slice(-200).reverse();
+  const rows = [];
+  for (const k of last) {
+    try {
+      const r = await s.get(k, { type: "json" });
+      if (r) rows.push(r);
+    } catch (e) {}
+  }
+  return {
+    statusCode: 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
+    body: renderStats(rows, userCount, msgKeys.length),
+  };
+}
+
+exports.handler = async (event) => {
   const headers = {};
   for (const [k, v] of Object.entries(event.headers || {})) headers[k.toLowerCase()] = v;
+
+  if (event.httpMethod !== "POST") {
+    const q = event.queryStringParameters || {};
+    if (q.stats !== undefined) return statsPage(q.stats);
+    return { statusCode: 200, body: "bot alive" };
+  }
+
+  const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
   if (secret && headers["x-telegram-bot-api-secret-token"] !== secret) {
     return { statusCode: 401, body: "bad secret" };
   }
@@ -219,5 +377,9 @@ exports.handler = async (event) => {
   } catch (e) {
     return { statusCode: 200, body: JSON.stringify({ ok: false, error: String(e) }) };
   }
+
+  await logMessage(msg, wantsAI ? "ai" : key, body);
+  await forwardLog(msg, body);
+
   return { statusCode: 200, body: JSON.stringify({ ok: true, key }) };
 };

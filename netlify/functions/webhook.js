@@ -164,7 +164,35 @@ function isGreeting(text) {
 // We talk to the Blobs HTTP API directly, so no package install is needed.
 const STORE = "site:botlog";
 
+// In Lambda-compatibility functions (exports.handler) Netlify passes the Blobs
+// credentials on the event itself: event.blobs (base64 {url, token}) plus the
+// x-nf-site-id header. Read those first, then fall back to the env var.
+let EVENT_CTX = null;
+let EVENT_BLOBS_SEEN = false;
+
+function setEventCtx(event) {
+  try {
+    if (!event || !event.blobs) return;
+    EVENT_BLOBS_SEEN = true;
+    const h = {};
+    for (const [k, v] of Object.entries(event.headers || {})) h[k.toLowerCase()] = v;
+    const data = JSON.parse(Buffer.from(event.blobs, "base64").toString("utf8"));
+    const siteID = h["x-nf-site-id"];
+    if (data && data.token && siteID) {
+      EVENT_CTX = {
+        siteID,
+        token: data.token,
+        edgeURL: data.url ? String(data.url).replace(/\/$/, "") : "",
+        apiURL: "https://api.netlify.com",
+      };
+    }
+  } catch (e) {
+    // ignore
+  }
+}
+
 function blobCtx() {
+  if (EVENT_CTX) return EVENT_CTX;
   const raw = process.env.NETLIFY_BLOBS_CONTEXT;
   if (!raw) return null;
   try {
@@ -339,7 +367,7 @@ async function statsPage(key) {
   }
   if (!(await blobStore())) {
     const raw = process.env.NETLIFY_BLOBS_CONTEXT || "";
-    let diag = "context env: " + (raw ? "present" : "MISSING");
+    let diag = "event.blobs: " + (EVENT_BLOBS_SEEN ? "present" : "absent") + " | context env: " + (raw ? "present" : "MISSING");
     try {
       const j = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
       diag += " | siteID: " + (j.siteID ? "yes" : "no") + " | token: " + (j.token ? "yes" : "no") + " | edgeURL: " + (j.edgeURL || j.uncachedEdgeURL ? "yes" : "no");
@@ -367,6 +395,7 @@ async function statsPage(key) {
 }
 
 exports.handler = async (event) => {
+  setEventCtx(event);
   const headers = {};
   for (const [k, v] of Object.entries(event.headers || {})) headers[k.toLowerCase()] = v;
 

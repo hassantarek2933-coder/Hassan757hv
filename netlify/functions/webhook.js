@@ -159,19 +159,72 @@ function isGreeting(text) {
   return GREET.some((g) => t === g || (t.length < 25 && t.includes(g)));
 }
 
-// ---------- logging (Netlify Blobs) ----------
-let _store = null, _storeTried = false;
+// ---------- logging (Netlify Blobs, no npm dependency) ----------
+// Netlify injects NETLIFY_BLOBS_CONTEXT (base64 JSON with siteID/token/edgeURL) into functions.
+// We talk to the Blobs HTTP API directly, so no package install is needed.
+const STORE = "site:botlog";
+
+function blobCtx() {
+  const raw = process.env.NETLIFY_BLOBS_CONTEXT;
+  if (!raw) return null;
+  try {
+    const j = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    if (!j.siteID || !j.token) return null;
+    const edgeURL = j.edgeURL || j.uncachedEdgeURL;
+    return {
+      siteID: j.siteID,
+      token: j.token,
+      edgeURL: edgeURL ? String(edgeURL).replace(/\/$/, "") : "",
+      apiURL: String(j.apiURL || "https://api.netlify.com").replace(/\/$/, ""),
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function blobURL(ctx, key) {
+  const base = ctx.edgeURL
+    ? ctx.edgeURL + "/" + ctx.siteID + "/" + STORE
+    : ctx.apiURL + "/api/v1/blobs/" + ctx.siteID + "/" + STORE;
+  return key ? base + "/" + encodeURIComponent(key) : base;
+}
+
+async function blobSet(key, obj) {
+  const ctx = blobCtx();
+  if (!ctx) return false;
+  const r = await fetch(blobURL(ctx, key), {
+    method: "PUT",
+    headers: { authorization: "Bearer " + ctx.token, "content-type": "application/json" },
+    body: JSON.stringify(obj),
+  });
+  return r.ok;
+}
+
+async function blobGet(key) {
+  const ctx = blobCtx();
+  if (!ctx) return null;
+  const r = await fetch(blobURL(ctx, key), { headers: { authorization: "Bearer " + ctx.token } });
+  if (!r.ok) return null;
+  try { return await r.json(); } catch (e) { return null; }
+}
+
+async function blobList(prefix) {
+  const ctx = blobCtx();
+  if (!ctx) return [];
+  const r = await fetch(blobURL(ctx) + "?prefix=" + encodeURIComponent(prefix), {
+    headers: { authorization: "Bearer " + ctx.token },
+  });
+  if (!r.ok) return [];
+  try {
+    const d = await r.json();
+    return (d.blobs || []).map((b) => b.key || b);
+  } catch (e) {
+    return [];
+  }
+}
 
 async function blobStore() {
-  if (_storeTried) return _store;
-  _storeTried = true;
-  try {
-    const mod = await import("@netlify/blobs");
-    _store = mod.getStore("botlog");
-  } catch (e) {
-    _store = null;
-  }
-  return _store;
+  return blobCtx() ? true : null;
 }
 
 function who(msg) {
@@ -182,8 +235,7 @@ function who(msg) {
 
 async function logMessage(msg, key, replyText) {
   try {
-    const s = await blobStore();
-    if (!s) return;
+    if (!(await blobStore())) return;
     const ts = Date.now();
     const w = who(msg);
     const rec = {
@@ -199,17 +251,17 @@ async function logMessage(msg, key, replyText) {
       key,
       reply: (replyText || "").slice(0, 400),
     };
-    await s.setJSON("msg-" + String(ts).padStart(14, "0") + "-" + msg.message_id, rec);
+    await blobSet("msg-" + String(ts).padStart(14, "0") + "-" + msg.message_id, rec);
 
     const ukey = "user-" + w.id;
     let u = null;
-    try { u = await s.get(ukey, { type: "json" }); } catch (e) { u = null; }
+    try { u = await blobGet(ukey); } catch (e) { u = null; }
     u = u || { first: rec.iso, count: 0 };
     u.last = rec.iso;
     u.count = (u.count || 0) + 1;
     u.name = w.name;
     u.username = w.username;
-    await s.setJSON(ukey, u);
+    await blobSet(ukey, u);
   } catch (e) {
     // never break the bot because logging failed
   }
@@ -285,24 +337,25 @@ async function statsPage(key) {
   if (!expected || key !== expected) {
     return { statusCode: 401, body: "unauthorized" };
   }
-  const s = await blobStore();
-  if (!s) {
-    return { statusCode: 500, body: "storage not available (is @netlify/blobs installed?)" };
+  if (!(await blobStore())) {
+    const raw = process.env.NETLIFY_BLOBS_CONTEXT || "";
+    let diag = "context env: " + (raw ? "present" : "MISSING");
+    try {
+      const j = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+      diag += " | siteID: " + (j.siteID ? "yes" : "no") + " | token: " + (j.token ? "yes" : "no") + " | edgeURL: " + (j.edgeURL || j.uncachedEdgeURL ? "yes" : "no");
+    } catch (e) {
+      diag += " | cannot decode";
+    }
+    return { statusCode: 500, body: "storage not available. " + diag };
   }
   let msgKeys = [], userCount = 0;
-  try {
-    const res = await s.list({ prefix: "msg-" });
-    msgKeys = (res.blobs || []).map((b) => b.key).sort();
-  } catch (e) {}
-  try {
-    const res = await s.list({ prefix: "user-" });
-    userCount = (res.blobs || []).length;
-  } catch (e) {}
+  try { msgKeys = (await blobList("msg-")).sort(); } catch (e) {}
+  try { userCount = (await blobList("user-")).length; } catch (e) {}
   const last = msgKeys.slice(-200).reverse();
   const rows = [];
   for (const k of last) {
     try {
-      const r = await s.get(k, { type: "json" });
+      const r = await blobGet(k);
       if (r) rows.push(r);
     } catch (e) {}
   }

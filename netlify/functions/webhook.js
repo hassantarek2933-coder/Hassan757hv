@@ -217,15 +217,39 @@ function blobURL(ctx, key) {
   return key ? base + "/" + encodeURIComponent(key) : base;
 }
 
+let LAST_ERR = "";
+
+function putURL(ctx, key, useApi) {
+  const base = (useApi || !ctx.edgeURL)
+    ? ctx.apiURL + "/api/v1/blobs/" + ctx.siteID + "/" + STORE
+    : ctx.edgeURL + "/" + ctx.siteID + "/" + STORE;
+  return base + "/" + encodeURIComponent(key);
+}
+
 async function blobSet(key, obj) {
   const ctx = blobCtx();
-  if (!ctx) return false;
-  const r = await fetch(blobURL(ctx, key), {
-    method: "PUT",
-    headers: { authorization: "Bearer " + ctx.token, "content-type": "application/json" },
-    body: JSON.stringify(obj),
-  });
-  return r.ok;
+  if (!ctx) {
+    LAST_ERR = "no context";
+    return false;
+  }
+  const body = JSON.stringify(obj);
+  const tries = ctx.edgeURL ? [false, true] : [true];
+  for (const useApi of tries) {
+    try {
+      const r = await fetch(putURL(ctx, key, useApi), {
+        method: "PUT",
+        headers: { authorization: "Bearer " + ctx.token, "content-type": "application/json" },
+        body,
+      });
+      if (r.ok) return true;
+      let t = "";
+      try { t = (await r.text()).slice(0, 200); } catch (e) {}
+      LAST_ERR = (useApi ? "api " : "edge ") + r.status + " " + t;
+    } catch (e) {
+      LAST_ERR = (useApi ? "api " : "edge ") + "error " + String(e).slice(0, 120);
+    }
+  }
+  return false;
 }
 
 async function blobGet(key) {
@@ -249,6 +273,25 @@ async function blobList(prefix) {
   } catch (e) {
     return [];
   }
+}
+
+async function blobDel(key) {
+  const ctx = blobCtx();
+  if (!ctx) return false;
+  const tries = ctx.edgeURL ? [false, true] : [true];
+  for (const useApi of tries) {
+    try {
+      const r = await fetch(putURL(ctx, key, useApi), {
+        method: "DELETE",
+        headers: { authorization: "Bearer " + ctx.token },
+      });
+      if (r.ok || r.status === 404) return true;
+      LAST_ERR = (useApi ? "api " : "edge ") + "delete " + r.status;
+    } catch (e) {
+      LAST_ERR = (useApi ? "api " : "edge ") + "delete error " + String(e).slice(0, 120);
+    }
+  }
+  return false;
 }
 
 async function blobStore() {
@@ -320,44 +363,79 @@ function esc(x) {
     .replace(/"/g, "&quot;");
 }
 
-function renderStats(rows, userCount, totalCount) {
+function renderStats(rows, userCount, totalCount, key) {
+  const K = esc(key);
   const items = rows.map((r) => {
     const when = new Date(r.ts).toLocaleString("ar-EG", { timeZone: "Africa/Cairo" });
     const src = r.chat_type === "private" ? "خاص" : (r.chat_title || "جروب");
+    const del =
+      '<form method="post" class="df" onsubmit="return confirm(\'تحذف الرسالة دي؟\')">' +
+      '<input type="hidden" name="stats" value="' + K + '">' +
+      '<input type="hidden" name="del" value="' + esc(r._k || "") + '">' +
+      '<button class="d" type="submit">حذف</button></form>';
     return (
       '<div class="m">' +
       '<div class="h"><b>' + esc(r.name) + "</b>" + (r.username ? ' <span class="u">@' + esc(r.username) + "</span>" : "") +
-      ' <span class="t">' + esc(when) + " · " + esc(src) + "</span></div>" +
+      ' <span class="t">' + esc(when) + " · " + esc(src) + "</span>" + del + "</div>" +
       '<div class="q">' + esc(r.text) + "</div>" +
       '<div class="a">↩️ ' + esc(r.reply) + "</div>" +
       "</div>"
     );
   }).join("");
+  const delAll =
+    '<form method="post" class="af" onsubmit="return confirm(\'هتحذف كل الرسايل وكل العدادات نهائي. متأكد؟\')">' +
+    '<input type="hidden" name="stats" value="' + K + '">' +
+    '<input type="hidden" name="delall" value="1">' +
+    '<button class="d2" type="submit">حذف الكل</button></form>';
   return (
     '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width, initial-scale=1">' +
     "<title>سجل بوت المنصة</title><style>" +
     "body{font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;background:#0f1720;color:#e8eef5;margin:0;padding:16px}" +
     "h1{font-size:20px;margin:0 0 12px}" +
-    ".stats{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}" +
-    ".card{background:#1b2733;border-radius:12px;padding:12px 16px;flex:1;min-width:120px}" +
+    ".stats{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;align-items:stretch}" +
+    ".card{background:#1b2733;border-radius:12px;padding:12px 16px;flex:1;min-width:110px}" +
     ".card b{display:block;font-size:24px;color:#ffd166}" +
     ".card span{font-size:13px;color:#9fb0c0}" +
     ".m{background:#1b2733;border-radius:12px;padding:12px;margin-bottom:10px}" +
-    ".h{font-size:13px;color:#9fb0c0;margin-bottom:6px}" +
+    ".h{font-size:13px;color:#9fb0c0;margin-bottom:6px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}" +
     ".u{color:#5fb3ff}" +
-    ".t{float:left;font-size:12px}" +
+    ".t{font-size:12px;opacity:.85}" +
     ".q{font-size:15px;line-height:1.6;white-space:pre-wrap}" +
     ".a{font-size:13px;color:#8fd694;margin-top:8px;white-space:pre-wrap;border-top:1px solid #26333f;padding-top:8px}" +
+    "form{display:inline;margin:0}" +
+    "button{font-family:inherit;cursor:pointer;border:0;border-radius:8px}" +
+    ".d{background:#3a2530;color:#ff9aa2;font-size:12px;padding:4px 10px}" +
+    ".d2{background:#c0392b;color:#fff;font-size:14px;padding:10px 16px;width:100%}" +
+    ".af{display:block;margin-bottom:16px}" +
     "</style></head><body>" +
     "<h1>سجل بوت المنصة</h1>" +
     '<div class="stats">' +
     '<div class="card"><b>' + totalCount + "</b><span>إجمالي الرسائل</span></div>" +
     '<div class="card"><b>' + userCount + "</b><span>عدد الطلاب</span></div>" +
     "</div>" +
+    (items ? delAll : "") +
     (items || '<div class="m">مفيش رسائل متسجلة لحد الآن.</div>') +
     "</body></html>"
   );
+}
+
+async function selfTest() {
+  const out = [];
+  const ctx = blobCtx();
+  out.push("context: " + (ctx ? "ok (edge " + (ctx.edgeURL ? "yes" : "no") + ")" : "MISSING"));
+  if (!ctx) return out.join("\n");
+  const key = "selftest-" + Date.now();
+  const ok = await blobSet(key, { hello: "world", ts: Date.now() });
+  out.push("write: " + (ok ? "ok" : "FAILED") + (LAST_ERR ? " :: " + LAST_ERR : ""));
+  try {
+    const back = await blobGet(key);
+    out.push("read back: " + (back ? "ok" : "null"));
+  } catch (e) {
+    out.push("read back error: " + String(e).slice(0, 120));
+  }
+  out.push("list selftest: " + (await blobList("selftest-")).length);
+  return out.join("\n");
 }
 
 async function statsPage(key) {
@@ -384,13 +462,13 @@ async function statsPage(key) {
   for (const k of last) {
     try {
       const r = await blobGet(k);
-      if (r) rows.push(r);
+      if (r) { r._k = k; rows.push(r); }
     } catch (e) {}
   }
   return {
     statusCode: 200,
     headers: { "content-type": "text/html; charset=utf-8" },
-    body: renderStats(rows, userCount, msgKeys.length),
+    body: renderStats(rows, userCount, msgKeys.length, key),
   };
 }
 
@@ -401,8 +479,29 @@ exports.handler = async (event) => {
 
   if (event.httpMethod !== "POST") {
     const q = event.queryStringParameters || {};
+    const expectedKey = process.env.STATS_KEY || process.env.TELEGRAM_WEBHOOK_SECRET;
+    if (q.selftest !== undefined && q.selftest === expectedKey) {
+      return { statusCode: 200, headers: { "content-type": "text/plain; charset=utf-8" }, body: await selfTest() };
+    }
     if (q.stats !== undefined) return statsPage(q.stats);
     return { statusCode: 200, body: "bot alive" };
+  }
+
+  // --- stats page actions (delete buttons): ordinary HTML form POST ---
+  const ctype = String(headers["content-type"] || "");
+  if (ctype.indexOf("application/x-www-form-urlencoded") !== -1) {
+    let raw = event.body || "";
+    if (event.isBase64Encoded) raw = Buffer.from(raw, "base64").toString("utf8");
+    const f = new URLSearchParams(raw);
+    const k = f.get("stats") || "";
+    const expectedKey = process.env.STATS_KEY || process.env.TELEGRAM_WEBHOOK_SECRET;
+    if (!expectedKey || k !== expectedKey) return { statusCode: 401, body: "unauthorized" };
+    if (f.get("del")) await blobDel(f.get("del"));
+    if (f.get("delall")) {
+      const all = (await blobList("msg-")).concat(await blobList("user-"));
+      for (const kk of all) await blobDel(kk);
+    }
+    return { statusCode: 303, headers: { location: "?stats=" + encodeURIComponent(k) }, body: "" };
   }
 
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
